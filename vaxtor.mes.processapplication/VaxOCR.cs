@@ -586,9 +586,11 @@ namespace vaxtor.mes.processapplication
 
                 WSResponse<string> response = client.Get(new Uri(uri, UriKind.Absolute));
 
-                if (response == null)
+                if (response == null || !response.Suceeded)
                 {
-                    string msg = "No response received from Trigger Read request";
+                    string msg = response != null && response.Message != null
+                        ? $"Trigger Read request failed: {response.Message.Message}"
+                        : "No response received from Trigger Read request";
                     Messages.LogError(GetACUrl(), $"{nameof(TriggerOCRReadInternal)}(30)", msg);
                     return false;
                 }
@@ -852,9 +854,12 @@ namespace vaxtor.mes.processapplication
                 StringContent content = new StringContent(configXml, Encoding.UTF8, "application/xml");
                 WSResponse<string> response = client.Post(content, new Uri(uri, UriKind.Absolute));
 
-                if (response == null)
+                if (response == null || !response.Suceeded)
                 {
-                    Messages.LogError(GetACUrl(), $"{nameof(UploadConfigurationXml)}(40)", "No response received from upload config request");
+                    string msg = response != null && response.Message != null
+                        ? $"Upload config request failed: {response.Message.Message}"
+                        : "No response received from upload config request";
+                    Messages.LogError(GetACUrl(), $"{nameof(UploadConfigurationXml)}(40)", msg);
                     return false;
                 }
 
