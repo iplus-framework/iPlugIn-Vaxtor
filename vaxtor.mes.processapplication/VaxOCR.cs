@@ -164,6 +164,30 @@ namespace vaxtor.mes.processapplication
             set;
         }
 
+        /// <summary>
+        /// Stable indicator of the current presence state (true = container in front of the camera).
+        /// Unlike LastContainerCode (which alternates between the code and "NONE" as the event stream
+        /// of the presence-check mode), this property only flips when the presence state actually changes.
+        /// </summary>
+        [ACPropertyBindingSource(9999, "State", "en{'Container present'}de{'Container vorhanden'}", "", true, true)]
+        public IACContainerTNet<bool> ContainerPresent
+        {
+            get;
+            set;
+        }
+
+        /// <summary>
+        /// The last container code that passed the ISO 6346 validation. Remains stable while the
+        /// container is present (unreliable "*"-marked reads and NONE results do not touch it)
+        /// and is cleared as soon as the presence check confirms the removal.
+        /// </summary>
+        [ACPropertyBindingSource(9999, "State", "en{'Last valid container code'}de{'Letzte gültige Container-Nummer'}", "", true, true)]
+        public IACContainerTNet<string> LastValidContainerCode
+        {
+            get;
+            set;
+        }
+
         private const string C_LowConfidenceMarker = "*";
         private double _MinConfidence;
         [ACPropertyInfo(true, 500, "en{'Polling [ms]'}de{'Abfragezyklus [ms]'}", DefaultValue = (double)99.0)]
@@ -240,6 +264,16 @@ namespace vaxtor.mes.processapplication
         protected const int C_WorkingMode_FreeFlow = 0;
         protected const int C_WorkingMode_Signaled = 1;
 
+        // The camera triggers an OCR read only 3ms after uploading the modified configuration.
+        // In that state its OCR engine is not ready yet and the triggered read spuriously returns NONE
+        // although the container is still present. Give the camera some time to apply the configuration
+        // before triggering.
+        private const int C_TriggerDelayAfterModeSwitchMs = 2000;
+
+        // A spurious NONE of a failing triggered read is refuted if a valid read exists within this
+        // time window before the NONE (observed camera writes a valid read ~80ms before each failing NONE).
+        private const double C_PresenceRefuteWindowSeconds = 15;
+
         [ACPropertyBindingSource(9999, "Config", "en{'Current Working Mode'}de{'Aktueller Arbeitsmodus'}", "",true, false)]
         public IACContainerTNet<int> CurrentWorkingMode
         {
@@ -312,6 +346,9 @@ namespace vaxtor.mes.processapplication
                         {
                             if (this.SetWorkingModeInternal(C_WorkingMode_Signaled))
                                 currentMode = this.CurrentWorkingMode.ValueT;
+                            // The camera needs a moment to apply the freshly uploaded configuration,
+                            // otherwise the triggered read races against the re-initialized OCR engine.
+                            Thread.Sleep(C_TriggerDelayAfterModeSwitchMs);
                         }
                         TriggerOCRReadInternal();
                     }
@@ -373,8 +410,27 @@ namespace vaxtor.mes.processapplication
                         .FirstOrDefault();
 
                     bool changed = false;
+                    VaxOCRContainer effectiveCont = lastCont;
                     if (lastCont != null)
                     {
+                        // A triggered read may fail spuriously: the camera writes a NONE although the container
+                        // is still present (observed ~80ms after a valid read of the same container, shortly
+                        // after a working-mode switch). Only treat the NONE as a real removal if no valid read
+                        // exists within a short time window before it. Otherwise use that valid read as the
+                        // current result, so the presence state and the workflow events stay stable.
+                        if (IsNoContainerPlaced(lastCont.ContainerCode))
+                        {
+                            VaxOCRContainer refuteCont = result.Containers
+                                .Where(c => !IsNoContainerPlaced(c.ContainerCode) && c.TakenOnValue != DateTime.MinValue)
+                                .Where(c => lastCont.TakenOnValue != DateTime.MinValue
+                                         && lastCont.TakenOnValue >= c.TakenOnValue
+                                         && (lastCont.TakenOnValue - c.TakenOnValue).TotalSeconds <= C_PresenceRefuteWindowSeconds)
+                                .OrderByDescending(c => c.TakenOnValue)
+                                .FirstOrDefault();
+                            if (refuteCont != null)
+                                effectiveCont = refuteCont;
+                        }
+
                         if (LastRetrievedID != null)
                         {
                             changed = LastRetrievedID.ValueT != lastCont.ID;
@@ -382,20 +438,39 @@ namespace vaxtor.mes.processapplication
                         }
                         if (LastContainerCode != null)
                         {
-                            if (lastCont.ConfidenceValue < MinConfidence)
-                                lastCont.ContainerCode = C_LowConfidenceMarker + lastCont.ContainerCode; // Mark as low confidence
-                            LastContainerCode.ValueT = lastCont.ContainerCode;
+                            // 1) A "NONE" result means "no container present" - it is a state, not a
+                            //    low-confidence read. Do not mark it with the unreliable marker,
+                            //    otherwise the NONE comparisons of the presence-check logic fail
+                            //    (IsNoContainerPlaced / presence-check mode) and the camera is re-triggered forever.
+                            // 2) Cameras may rate valid codes just below MinConfidence (observed: 98.7-98.9 with MinConfidence=99).
+                            //    A code that passes the ISO 6346 check-digit validation is reliable by construction
+                            //    even when its confidence is slightly below the threshold.
+                            if (   effectiveCont.ConfidenceValue < MinConfidence
+                                && !IsNoContainerPlaced(effectiveCont.ContainerCode)
+                                && !IsContainerCode(effectiveCont.ContainerCode))
+                                effectiveCont.ContainerCode = C_LowConfidenceMarker + effectiveCont.ContainerCode; // Mark as low confidence
+                            LastContainerCode.ValueT = effectiveCont.ContainerCode;
                         }
+                        if (ContainerPresent != null)
+                        {
+                            // True for any non-empty, non-NONE result (also for "*"-marked unreliable
+                            // codes) so it stays consistent with the presence-check trigger logic.
+                            ContainerPresent.ValueT = !IsNoContainerPlaced(effectiveCont.ContainerCode);
+                        }
+                        UpdateLastValidContainerCode(effectiveCont.ContainerCode);
                     }
 
                     if (changed)
                     {
-                        ProcessRecognitions(lastCont, result.Containers);
+                        ProcessRecognitions(effectiveCont, result.Containers);
 
-                        string containerCodeAfter = LastContainerCode.ValueT;
-                        // Switch back to Free Flow mode to avoid unnecessary Reads
+                        // Switch back to Free Flow mode to avoid unnecessary Reads. This is done based on the
+                        // raw last record (not on the possibly refuted presence state), so the camera keeps
+                        // writing free-flow reads that refute spurious NONEs of failing triggered reads.
                         if (   PollingMode == C_PollingMode_On_WithPresenceCheck
-                            && string.Equals(containerCodeAfter, C_NoContainerPresent, StringComparison.OrdinalIgnoreCase)
+                            && lastCont != null
+                            && !string.IsNullOrEmpty(lastCont.ContainerCode)
+                            && string.Equals(lastCont.ContainerCode, C_NoContainerPresent, StringComparison.OrdinalIgnoreCase)
                             && CurrentWorkingMode.ValueT == C_WorkingMode_Signaled)
                         {
                             this.SetWorkingModeInternal(C_WorkingMode_FreeFlow);
@@ -483,7 +558,7 @@ namespace vaxtor.mes.processapplication
                 }
                 if (currentMode != C_WorkingMode_Signaled)
                 {
-                    string msg = $"Camera must be in sihnaled mode (working_mode=1) to trigger reads. Current mode: {currentMode}";
+                    string msg = $"Camera must be in signaled mode (working_mode=1) to trigger reads. Current mode: {currentMode}";
                     Messages.LogWarning(GetACUrl(), $"{nameof(TriggerOCRReadInternal)}(05)", msg);
                     return false;
                 }
@@ -508,9 +583,11 @@ namespace vaxtor.mes.processapplication
 
                 WSResponse<string> response = client.Get(new Uri(uri, UriKind.Absolute));
 
-                if (response == null)
+                if (response == null || !response.Suceeded)
                 {
-                    string msg = "No response received from Trigger Read request";
+                    string msg = response != null && response.Message != null
+                        ? $"Trigger Read request failed: {response.Message.Message}"
+                        : "No response received from Trigger Read request";
                     Messages.LogError(GetACUrl(), $"{nameof(TriggerOCRReadInternal)}(30)", msg);
                     return false;
                 }
@@ -639,6 +716,23 @@ namespace vaxtor.mes.processapplication
                     //    .FirstOrDefault();
 
                     bool changed = false;
+                    VaxOCRContainer effectiveCont = lastCont;
+                    if (lastCont != null)
+                    {
+                        // Refute spurious NONEs of failing triggered reads (see RetrieveDBRecognitions)
+                        if (IsNoContainerPlaced(lastCont.ContainerCode))
+                        {
+                            VaxOCRContainer refuteCont = result.Containers
+                                .Where(c => !IsNoContainerPlaced(c.ContainerCode) && c.TakenOnValue != DateTime.MinValue)
+                                .Where(c => lastCont.TakenOnValue != DateTime.MinValue
+                                         && lastCont.TakenOnValue >= c.TakenOnValue
+                                         && (lastCont.TakenOnValue - c.TakenOnValue).TotalSeconds <= C_PresenceRefuteWindowSeconds)
+                                .OrderByDescending(c => c.TakenOnValue)
+                                .FirstOrDefault();
+                            if (refuteCont != null)
+                                effectiveCont = refuteCont;
+                        }
+                    }
                     if (lastCont != null)
                     {
                         if (LastRetrievedID != null)
@@ -646,13 +740,20 @@ namespace vaxtor.mes.processapplication
                             changed = LastRetrievedID.ValueT != lastCont.ID;
                             LastRetrievedID.ValueT = lastCont.ID;
                         }
-                        if (lastCont.ConfidenceValue < MinConfidence)
-                            lastCont.ContainerCode = C_LowConfidenceMarker + lastCont.ContainerCode; // Mark as low confidence
-                        LastContainerCode.ValueT = lastCont.ContainerCode;
+                        // Don't mark "NONE" or valid ISO 6346 codes as low confidence
+                        // (see comment in RetrieveDBRecognitions)
+                        if (   effectiveCont.ConfidenceValue < MinConfidence
+                            && !IsNoContainerPlaced(effectiveCont.ContainerCode)
+                            && !IsContainerCode(effectiveCont.ContainerCode))
+                            effectiveCont.ContainerCode = C_LowConfidenceMarker + effectiveCont.ContainerCode; // Mark as low confidence
+                        LastContainerCode.ValueT = effectiveCont.ContainerCode;
+                        if (ContainerPresent != null)
+                            ContainerPresent.ValueT = !IsNoContainerPlaced(effectiveCont.ContainerCode);
+                        UpdateLastValidContainerCode(effectiveCont.ContainerCode);
                     }
 
                     if (changed)
-                        ProcessRecognitions(lastCont, result.Containers);
+                        ProcessRecognitions(effectiveCont, result.Containers);
                 }
 
                 if (workingModeBefore != workingModeAfter && workingModeAfter != C_WorkingMode_Unkown)
@@ -750,9 +851,12 @@ namespace vaxtor.mes.processapplication
                 StringContent content = new StringContent(configXml, Encoding.UTF8, "application/xml");
                 WSResponse<string> response = client.Post(content, new Uri(uri, UriKind.Absolute));
 
-                if (response == null)
+                if (response == null || !response.Suceeded)
                 {
-                    Messages.LogError(GetACUrl(), $"{nameof(UploadConfigurationXml)}(40)", "No response received from upload config request");
+                    string msg = response != null && response.Message != null
+                        ? $"Upload config request failed: {response.Message.Message}"
+                        : "No response received from upload config request";
+                    Messages.LogError(GetACUrl(), $"{nameof(UploadConfigurationXml)}(40)", msg);
                     return false;
                 }
 
@@ -999,6 +1103,13 @@ namespace vaxtor.mes.processapplication
                 {
                     lastId = LastRetrievedID.ValueT;
                 }
+
+                // When polling incrementally by id, the page offset must stay 0.
+                // Otherwise page=PageToRetrieve is applied to the id-filtered record set
+                // and skips past the new records, so the poller never sees them.
+                // PageToRetrieve is only honored for the initial request (id=0).
+                bool incrementalById = int.TryParse(lastId, out int idVal) && idVal > 0;
+                _QueryParams[QueryParamPage] = incrementalById ? "0" : PageToRetrieve.ToString();
                 _QueryParams[QueryParamID] = lastId;
 
                 // Build the complete URI
@@ -1097,6 +1208,22 @@ namespace vaxtor.mes.processapplication
                 Messages.LogException(GetACUrl(), $"{nameof(Deserialize)}(10)", ex);
                 return null;
             }
+        }
+
+        /// <summary>
+        /// Updates LastValidContainerCode: keeps the last code that passed the ISO 6346 validation
+        /// while the container is present, ignores garbage/"*"-marked reads and clears the value
+        /// when the presence check reports "NONE" (container removed).
+        /// </summary>
+        private void UpdateLastValidContainerCode(string containerCode)
+        {
+            if (LastValidContainerCode == null)
+                return;
+
+            if (IsContainerCode(containerCode))
+                LastValidContainerCode.ValueT = containerCode;
+            else if (IsNoContainerPlaced(containerCode))
+                LastValidContainerCode.ValueT = string.Empty;
         }
 
         public virtual void ProcessRecognitions(VaxOCRContainer lastContainer, List<VaxOCRContainer> containers)

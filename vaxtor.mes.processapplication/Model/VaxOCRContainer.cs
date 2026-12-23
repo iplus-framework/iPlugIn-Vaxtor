@@ -66,6 +66,10 @@ namespace vaxtor.mes.processapplication
         public string OwnerCountry { get; set; }
 
         [DataMember]
+        [XmlAttribute("taken_on")]
+        public string TakenOn { get; set; }
+
+        [DataMember]
         [XmlAttribute("timestamp")]
         public string Timestamp { get; set; }
 
@@ -80,6 +84,22 @@ namespace vaxtor.mes.processapplication
                 if (!double.TryParse(Confidence, NumberStyles.Float, CultureInfo.InvariantCulture, out double value))
                     value = 0.0;
                 return value;
+            }
+        }
+
+        /// <summary>
+        /// UTC time of the read as reported by the camera ("taken_on" attribute, e.g. 2026-11-04T15:52:47.441Z).
+        /// DateTime.MinValue if the attribute is missing or unparsable.
+        /// </summary>
+        public DateTime TakenOnValue
+        {
+            get
+            {
+                DateTime result;
+                if (string.IsNullOrEmpty(TakenOn)
+                    || !DateTime.TryParse(TakenOn, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out result))
+                    return DateTime.MinValue;
+                return result;
             }
         }
 
